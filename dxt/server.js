@@ -7,7 +7,6 @@
  * It includes all dependencies and can run without external npm packages.
  */
 
-const readline = require('readline');
 const https = require('https');
 const http = require('http');
 const fs = require('fs');
@@ -284,43 +283,35 @@ function main() {
   debug('Starting DXT MCP Server');
   debug('Mode:', MODE);
 
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    terminal: false
-  });
+  // Set up stdio transport with Content-Length framing (MCP standard)
+  let inputBuffer = Buffer.alloc(0);
 
-  rl.on('line', async (line) => {
-    const trimmedLine = line.trim();
-    if (!trimmedLine) {
-      return; // Skip empty lines
-    }
+  function sendResponse(response) {
+    const body = JSON.stringify(response);
+    const header = `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n`;
+    process.stdout.write(header);
+    process.stdout.write(body);
+  }
 
+  async function processMessage(bodyStr) {
     let message = null;
-    
     try {
-      // Parse the incoming JSON-RPC message
-      message = JSON.parse(trimmedLine);
+      message = JSON.parse(bodyStr);
       debug('Received message:', message.method, 'id:', message.id);
-      
-      // Handle the message
+
       const response = await handleMessage(message);
-      
-      // Send response if one is expected
+
       if (response !== null) {
         const responseStr = JSON.stringify(response);
         debug('Sending response:', responseStr.substring(0, 100) + (responseStr.length > 100 ? '...' : ''));
-        console.log(responseStr);
+        sendResponse(response);
       }
-      
     } catch (parseError) {
-      debug('Parse error for line:', trimmedLine.substring(0, 100));
       debug('Parse error details:', parseError.message);
-      
-      // Create parse error response
+
       const errorResponse = {
         jsonrpc: '2.0',
-        id: null, // Can't get ID from malformed JSON
+        id: null,
         error: {
           code: -32700,
           message: 'Parse error'
@@ -330,21 +321,50 @@ function main() {
       if (DEBUG) {
         errorResponse.error.data = {
           originalError: parseError.message,
-          receivedData: trimmedLine.substring(0, 200)
+          receivedData: bodyStr.substring(0, 200)
         };
       }
 
-      console.log(JSON.stringify(errorResponse));
+      sendResponse(errorResponse);
     }
+  }
+
+  function processInputBuffer() {
+    while (true) {
+      const separatorIndex = inputBuffer.indexOf('\r\n\r\n');
+      if (separatorIndex === -1) return;
+
+      const headerStr = inputBuffer.subarray(0, separatorIndex).toString('utf8');
+      const match = headerStr.match(/Content-Length:\s*(\d+)/i);
+      if (!match) {
+        inputBuffer = inputBuffer.subarray(separatorIndex + 4);
+        continue;
+      }
+
+      const contentLength = parseInt(match[1], 10);
+      const bodyStart = separatorIndex + 4;
+
+      if (inputBuffer.length < bodyStart + contentLength) return;
+
+      const bodyStr = inputBuffer.subarray(bodyStart, bodyStart + contentLength).toString('utf8');
+      inputBuffer = inputBuffer.subarray(bodyStart + contentLength);
+
+      processMessage(bodyStr);
+    }
+  }
+
+  process.stdin.on('data', (chunk) => {
+    inputBuffer = Buffer.concat([inputBuffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    processInputBuffer();
   });
 
-  rl.on('close', () => {
+  process.stdin.on('end', () => {
     debug('Server shutting down');
     process.exit(0);
   });
 
-  process.on('SIGINT', () => rl.close());
-  process.on('SIGTERM', () => rl.close());
+  process.on('SIGINT', () => process.exit(0));
+  process.on('SIGTERM', () => process.exit(0));
 
   debug('DXT MCP Server ready');
 }
